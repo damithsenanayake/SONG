@@ -1,12 +1,17 @@
 import numpy as np
 from umap import UMAP
-from sklearn.decomposition import PCA, TruncatedSVD
+from sklearn.decomposition import PCA, TruncatedSVD, IncrementalPCA
 from scipy.sparse import issparse
 from sklearn.base import BaseEstimator
+from umap.umap_ import optimize_layout_euclidean
+from scipy.sparse import coo_matrix
+from scipy.optimize import minimize
+
+from song.retention import neighborhood_temperature, position_kl_loss_and_grad
 
 from song.util import find_spread_tightness, \
     bulk_grow_with_drifters, embed_batch_epochs, \
-    train_for_batch_batch, sq_eucl_opt, get_closest_for_inputs
+    train_for_batch_batch, sq_eucl_opt, get_closest_for_inputs, get_fast_knn
 
 INT32_MIN = np.iinfo(np.int32).min + 1
 INT32_MAX = np.iinfo(np.int32).max - 1
@@ -15,13 +20,15 @@ INT32_MAX = np.iinfo(np.int32).max - 1
 class SONG(BaseEstimator):
 
     def __init__(self, n_components=2, n_neighbors=1,
-                 lr=1., gamma=None, so_steps = None,
-                 spread_factor=0.01,
+                 lr=1., gamma=None, so_steps = None, mutable_graph = True,
+                 spread_factor=0.9,
                  spread=1., min_dist=0.1, ns_rate=5,
                  agility=1., verbose=0,
                  max_age=3,
                  random_seed=1, epsilon=.9, a=None, b=None, final_vector_count=None, dispersion_method = 'UMAP',
-                 fvc_growth=0.5, chunk_size = 1000, non_so_rate = 0, low_memory = False, sampled_batches = False, um_min_dist = 0.001, um_lr = 0.01, um_epochs = 11):
+                 fvc_growth=0.5, chunk_size = 1000, pc_components = 50, non_so_rate = 0, low_memory = False, sampled_batches = False, um_min_dist = 0.001, um_lr = 0.01, um_epochs = 11,
+                 retention_kl_weight=0.0, retention_position_weight=0.0,
+                 retention_anchor_count=256, retention_maxiter=30, retention_source='samples'):
 
         ''' Initialize a SONG to reduce data.
 
@@ -69,6 +76,24 @@ class SONG(BaseEstimator):
         :param fvc_growth: In incremental scenarios, what is the expected growth ratio of coding vectors in subsequent
         visualizations.
 
+        :param retention_kl_weight: Optional weight for KL between old and updated
+        anchor-neighborhood distributions. Enabled on the initial fit to retain
+        a fixed sample of old input vectors; applied after later fits.
+
+        :param retention_position_weight: Optional Gaussian-position KL weight
+        to keep old anchors in the same coordinate frame.
+
+        :param retention_anchor_count: Number of old input vectors retained as
+        anchors. They are not replayed during the SONG prototype update.
+
+        :param retention_maxiter: Maximum L-BFGS iterations in the post-update
+        refinement.
+
+        :param retention_source: 'samples' keeps old input anchors and refines
+        output coordinates. 'prototypes' snapshots learned W and Y, protects
+        their indices from recycling, and refines both spaces using KL. The
+        prototype option does not replay old input rows.
+
         '''
 
         self.max_epochs_per_sample = np.float32(1)
@@ -104,14 +129,135 @@ class SONG(BaseEstimator):
         self.um_epochs = um_epochs
         self.um_min_dist = um_min_dist
         self.chunk_size = chunk_size
+        self.pca = None
+        self.pc_components = pc_components
+        self.mutable_graph = mutable_graph
+        if retention_kl_weight < 0 or retention_position_weight < 0:
+            raise ValueError('retention weights must be nonnegative')
+        if retention_anchor_count < 2 or retention_maxiter < 1:
+            raise ValueError('retention_anchor_count >= 2 and retention_maxiter >= 1 are required')
+        if retention_source not in ('samples', 'prototypes'):
+            raise ValueError("retention_source must be 'samples' or 'prototypes'")
+        self.retention_source = retention_source
+        self.retention_kl_weight = retention_kl_weight
+        self.retention_position_weight = retention_position_weight
+        self.retention_anchor_count = retention_anchor_count
+        self.retention_maxiter = retention_maxiter
+        self._retention_anchor_X = None
+        self._retention_anchor_Y = None
+        self.retention_result_ = None
+        self._last_reduction = None
+        self._protected_prototypes = 0
 
         if not sampled_batches is None:
             self.sampled_batches = sampled_batches
         else:
             self.sampled_batches = low_memory
 
+    def __repr__(self):
+        return f'SONG model: n(coding vectors) = {self.W.shape[0]}, n(dimensions) = {self.W.shape[1]}, n(components) = {self.Y.shape[1]}' if self.trained else f'untrained SONG model'
 
-    def fit(self, X, reduction = 'PCA'):
+    def _train_pca(self, X):
+
+        self.pca = PCA(n_components=np.min([self.pc_components, X.shape[0], X.shape[1]]), random_state = self.random_seed)
+        self.pca.fit(X.toarray() if issparse(X) else X)
+
+    def _get_XPCA(self, X):
+        nc = np.min([self.pc_components, X.shape[0], X.shape[1]])
+        X_pca = np.zeros((X.shape[0], nc))
+        chunk_size = 5000
+        if issparse(X):
+            n_chunks = X.shape[0] // chunk_size + 1
+
+            for i in range(n_chunks):
+                st = i * chunk_size
+                et = (i + 1) * chunk_size
+
+                X_c = X[st:et].toarray()
+                if X_c.shape[0]:
+                    X_pca[st:et] = self.pca.transform(X_c)
+
+        else:
+
+            X_pca = self.pca.transform(X)
+
+        return X_pca
+
+    def _retention_indices(self, X):
+        if self._last_reduction == 'PCA' and self.pca is not None and X.shape[1] > self.pc_components:
+            X_search = self._get_XPCA(X).astype(np.float32)
+            W_search = self._get_XPCA(self.W).astype(np.float32)
+        else:
+            X_search = X.toarray().astype(np.float32) if issparse(X) else np.asarray(X, dtype=np.float32)
+            W_search = self.W.astype(np.float32)
+        return get_closest_for_inputs(X_search, W_search)[0]
+
+    def _apply_retention_kl(self):
+        indices = self._retention_indices(self._retention_anchor_X)
+        unique, inverse = np.unique(indices, return_inverse=True)
+        reference = self._retention_anchor_Y.astype(np.float64)
+        temperature = neighborhood_temperature(reference)
+        original = self.Y[unique].astype(np.float64)
+
+        def objective(flat):
+            positions = flat.reshape(original.shape)
+            value, anchor_gradient, _, _ = position_kl_loss_and_grad(
+                positions[inverse], reference, temperature,
+                self.retention_kl_weight, self.retention_position_weight)
+            prototype_gradient = np.zeros_like(positions)
+            np.add.at(prototype_gradient, inverse, anchor_gradient)
+            return value, prototype_gradient.ravel()
+
+        before = objective(original.ravel())[0]
+        result = minimize(objective, original.ravel(), jac=True, method='L-BFGS-B',
+                          options={'maxiter': self.retention_maxiter})
+        self.Y[unique] = result.x.reshape(original.shape).astype(np.float32)
+        self.retention_result_ = {
+            'loss_before': float(before), 'loss_after': float(result.fun),
+            'iterations': int(result.nit), 'success': bool(result.success),
+            'anchor_count': len(reference), 'affected_prototypes': len(unique),
+            'temperature': temperature,
+        }
+
+    def _optimize_prototype_space(self, current, reference):
+        current = np.asarray(current, dtype=np.float64)
+        reference = np.asarray(reference, dtype=np.float64)
+        temperature = neighborhood_temperature(reference)
+
+        def objective(flat):
+            value, gradient, _, _ = position_kl_loss_and_grad(
+                flat.reshape(current.shape), reference, temperature,
+                self.retention_kl_weight, self.retention_position_weight)
+            return value, gradient.ravel()
+
+        before = objective(current.ravel())[0]
+        result = minimize(objective, current.ravel(), jac=True, method='L-BFGS-B',
+                          options={'maxiter': self.retention_maxiter})
+        return result.x.reshape(current.shape), {
+            'loss_before': float(before), 'loss_after': float(result.fun),
+            'iterations': int(result.nit), 'success': bool(result.success),
+            'temperature': temperature,
+        }
+
+    def _apply_prototype_retention_kl(self, old_W, old_Y):
+        count = len(old_W)
+        if self._last_reduction == 'PCA' and self.pca is not None and old_W.shape[1] > self.pc_components:
+            old_input = self.pca.transform(old_W).astype(np.float64)
+            current_input = self.pca.transform(self.W[:count]).astype(np.float64)
+            updated_input, input_result = self._optimize_prototype_space(current_input, old_input)
+            input_delta = (updated_input - current_input) @ self.pca.components_
+            self.W[:count] += input_delta.astype(np.float32)
+        else:
+            updated_input, input_result = self._optimize_prototype_space(self.W[:count], old_W)
+            self.W[:count] = updated_input.astype(np.float32)
+        updated_output, output_result = self._optimize_prototype_space(self.Y[:count], old_Y)
+        self.Y[:count] = updated_output.astype(np.float32)
+        self.retention_result_ = {
+            'source': 'prototypes', 'protected_prototypes': count,
+            'input': input_result, 'output': output_result,
+        }
+
+    def fit(self, X, reduction = 'PCA', corrected_PC = np.array([])):
         '''
         :param X: The input dataset normalized over the dataset to range [0, 1].
         :param L: If needed, provide labels for the intermediate visualizations. Must be same length as input array and
@@ -119,17 +265,35 @@ class SONG(BaseEstimator):
         :return: Y : The Mapped Coordinates in the desired output space (default = 2 ).
         '''
         X = X.astype(np.float32)
+        self.retention_result_ = None
+        self._last_reduction = reduction
+        retention_active = self.retention_kl_weight > 0 or self.retention_position_weight > 0
+        if (self.retention_source == 'samples' and self.trained and retention_active
+                and self._retention_anchor_X is None):
+            raise ValueError('sample retention must be enabled before the initial fit')
+        incremental_retention = self.trained and retention_active
+        old_prototype_W = old_prototype_Y = None
+        self._protected_prototypes = 0
+        if self.trained and self.retention_source == 'prototypes':
+            old_prototype_W = self.W.copy()
+            old_prototype_Y = self.Y.copy()
+            self._protected_prototypes = len(old_prototype_W)
 
-        if reduction == 'PCA':
-            if self.verbose:
-                print('Fitting Reduction for Neighborhood Function Calculation')
-            self.pca = PCA(n_components=np.min([100, X.shape[0], X.shape[1]]) , random_state= self.random_seed) if not issparse(X) else TruncatedSVD(
-            n_components=np.min([100, X.shape[0], X.shape[1]])-1, random_state= self.random_seed)
-            self.pca.fit(X[self.random_state.permutation(X.shape[0])[:10000]])
-            if self.verbose:
-                print ('reduction model fitted!')
-
-        X_PCA = self.pca.transform(X) if X.shape[1] > 100 else X
+        use_pca = reduction == 'PCA' and X.shape[1] > self.pc_components
+        if use_pca:
+            if self.pca is None:
+                if corrected_PC.shape[0]:
+                    raise ValueError('corrected_PC requires a fitted PCA model for coding vectors')
+                if self.verbose:
+                    print('Fitting Reduction for Neighborhood Function Calculation')
+                self._train_pca(X[self.random_state.permutation(X.shape[0])[:10000]])
+                if self.verbose:
+                    print('reduction model fitted!')
+            X_PCA = corrected_PC if corrected_PC.shape[0] else self._get_XPCA(X)
+            if X_PCA.shape != (X.shape[0], self.pca.n_components_):
+                raise ValueError('corrected_PC must match the fitted PCA dimensions')
+        else:
+            X_PCA = X
         verbose = self.verbose
         sparse = issparse(X)
         min_dist = self.min_dist
@@ -138,14 +302,16 @@ class SONG(BaseEstimator):
         min_batch = 1000 if not self.sampled_batches else 10000
 
         if self.ss is None:
-            if not self.sampled_batches:
-                self.ss = (X.shape[0]//1000 * (3 if X.shape[0] < 100000 else 2)) if self.low_memory else (30 if X.shape[0] > 100000 else 50)
+            if X.shape[0] < 100000 or not self.sampled_batches:
+                self.ss = 100#(20 if X.shape[0] > 100000 else 20)
             else:
                 self.ss = X.shape[0] // min_batch + 10
         self.max_its = self.ss * self.non_so_rate
 
         if self.alpha is None and self.beta is None:
             alpha, beta = find_spread_tightness(spread, min_dist)
+            self.alpha = alpha
+            self.beta = beta
         else:
             alpha = self.alpha
             beta = self.beta
@@ -153,7 +319,9 @@ class SONG(BaseEstimator):
 
         if self.sf is None:
             self.sf = np.log(4) / (2 * self.ss)
-        thresh_g = -np.log(X.shape[1]) * np.log(self.sf)
+
+        error_scale = np.median(np.linalg.norm(X-X.mean(axis=0) if not (reduction == 'PCA') else X_PCA-X_PCA.mean(axis=0), axis=1))**2
+        thresh_g = -(X.shape[1]) if not (reduction=='PCA') else -(X_PCA.shape[1]) * np.log(self.sf) * error_scale
 
         so_lr_st = self.lrst
         if self.prototypes is None:
@@ -174,7 +342,7 @@ class SONG(BaseEstimator):
             Y = self.Y
             E_q = self.E_q
             self.prototypes += self.prototypes * self.prot_inc_portion
-            self.prototypes = np.int(self.prototypes)
+            self.prototypes = int(self.prototypes)
             if verbose:
                 print('Using Trained Map')
         else:
@@ -199,7 +367,7 @@ class SONG(BaseEstimator):
         soeds = np.arange(self.ss)
         sratios = ((soeds) * 1. / (self.ss - 1))
 
-        batch_sizes = (X.shape[0] - min_batch) * ((sratios * 0) if self.low_memory else sratios ** (10) ) + min_batch
+        batch_sizes = (X.shape[0] - min_batch) * ((sratios * 0) if self.low_memory else sratios ** (100) ) + min_batch
         epsilon = self.epsilon
         lr_sigma = np.float32(5)
         drifters = np.array([])
@@ -216,16 +384,17 @@ class SONG(BaseEstimator):
                 non_growing_iter = 0
                 shp = np.arange(G.shape[0]).astype(np.int32)
 
-                if self.prototypes >= G.shape[0] and i > 0:
+                if self.mutable_graph and self.prototypes >= G.shape[0] and i > 0:
                     ''' Growing of new coding vectors and low-dimensional vectors '''
-                    W, G, Y, E_q = bulk_grow_with_drifters(shp, E_q, thresh_g, drifters, G, W, Y)
+                    W, G, Y, E_q = bulk_grow_with_drifters(
+                        shp, E_q, thresh_g, drifters[drifters >= self._protected_prototypes], G, W, Y)
 
                 '''shp is an index set used for optimizing search operations'''
                 shp = np.arange(G.shape[0], dtype=np.int32)
 
                 chunk_size =  self.chunk_size if i else 100
                 n_chunks = X_presented.shape[0]//chunk_size + 1
-                if reduction == 'PCA' and X.shape[1] > 100:
+                if use_pca:
                     W_ = self.pca.transform(W).astype(np.float32)
                 else:
                     W_ = W
@@ -269,9 +438,18 @@ class SONG(BaseEstimator):
         self.W = W
         self.Y = Y
         self.G = G
-        self.E_q = E_q * 0
+        self.E_q = E_q
         self.so_lr_st = so_lr_st
         self.trained = True
+        if incremental_retention and self.retention_source == 'prototypes':
+            self._apply_prototype_retention_kl(old_prototype_W, old_prototype_Y)
+        elif incremental_retention:
+            self._apply_retention_kl()
+        elif retention_active and self.retention_source == 'samples' and self._retention_anchor_X is None:
+            count = min(self.retention_anchor_count, len(X))
+            anchor_ids = np.random.RandomState(self.random_seed).choice(len(X), count, replace=False)
+            self._retention_anchor_X = X[anchor_ids].copy()
+            self._retention_anchor_Y = self.Y[self._retention_indices(self._retention_anchor_X)].copy()
         if verbose:
             print('\n Done ...')
         return self
@@ -279,20 +457,22 @@ class SONG(BaseEstimator):
     def batch_train(self, X):
         pass
 
-    def fit_transform(self, X, reduction = 'PCA'):
-        self.fit(X, reduction)
+    def fit_transform(self, X, reduction = 'PCA', corrected_PC = np.array([])):
+        self.fit(X, reduction, corrected_PC)
         return self.transform(X, reduction)
 
-    def transform(self, X, reduction = 'PCA'):
+    def transform(self, X, reduction = 'PCA', corrected_PC = np.array([])):
 
         '''Adding a PCA-reduction to speed up the transform process'''
 
 
-        if reduction == 'PCA':
+        if reduction == 'PCA' and X.shape[1]>self.pc_components:
 
-            W_pc = self.pca.transform(self.W).astype(np.float32)
-            X_pc = self.pca.transform(X).astype(np.float32)
-
+            W_pc = self._get_XPCA(self.W).astype(np.float32)
+            if not corrected_PC.shape[0]:
+                X_pc = self._get_XPCA(X)
+            else:
+                X_pc = corrected_PC
             if len(X_pc.shape) == 1:
                 X_pc = np.array([X_pc])
 
@@ -301,75 +481,77 @@ class SONG(BaseEstimator):
 
             for i in range(X.shape[0] // chunk + 1):
                 X_b = X_pc[i * chunk: (i + 1) * chunk]
-                min_dist_args.extend(list(get_closest_for_inputs(np.float32(X_b), W_pc)))
+                min_dist_args.extend(list(get_closest_for_inputs(np.float32(X_b), W_pc)[0]))
         else:
+            X_pc = X
             if len(X.shape) == 1:
                 X = np.array([X])
-
+            W_pc = self.W
             min_dist_args = []
 
             chunk = 1000
 
             for i in range(X.shape[0]//chunk + 1):
-                X_b = X[i * chunk : (i+1) * chunk].toarray()
-                min_dist_args.extend(list(get_closest_for_inputs(np.float32(X_b), self.W)))
+                X_b = X[i * chunk : (i+1) * chunk].toarray() if issparse(X) else X[i * chunk : (i+1) * chunk]
+                min_dist_args.extend(list(get_closest_for_inputs(np.float32(X_b), self.W)[0]))
 
         output = self.Y[min_dist_args]
 
         Y = output
         if self.dispersion_method == 'UMAP':
-            ''' This step is needed to synchronize with UMAP dispersion'''
-            self.Y_loc = Y.min(axis=0)
-            self.Y_scale = Y.max(axis=0) - Y.min(axis=0)
-            Y_init = 10 * (Y - self.Y_loc) / self.Y_scale
-            if Y.shape[0] == 1:
-                if self.disp_model == None:
-                    raise ValueError('Please ensure that your input is larger than 1 vector')
-                else:
-                    x_pc = X_pc
-                    output = self.disp_model.fit_transform(x_pc)
-                    output = ((output) * (self.Y_scale) / 10.) + self.Y_loc
-
-            else:
-                self.disp_model = UMAP(learning_rate=self.um_lr, n_components=self.dim, n_epochs=self.um_epochs, init=Y_init, min_dist=self.um_min_dist)
-                if self.verbose:
-                    print('\nDispersing output using UMAP...')
-                output = self.disp_model.fit_transform(X_pc)
-                output = ((output) * (self.Y_scale) / 10.) + self.Y_loc
-            if self.verbose:
-                print('\nUMAP dispersion finished!')
+            Y += self.random_state.random_sample(Y.shape) * 0.001
+            output = self.get_umap_dispersion(Y, X_pc.astype(np.float32), W_pc.astype(np.float32))
 
         return output
 
+    def get_umap_dispersion(self, Y_init, X_pc, W_pc):
+        if self.verbose:
+            print('constructing graph')
+        # values, rows, cols = get_fast_knn(X_pc,  W_pc, 15, self.G)
+        #
+        # epochs_per_sample = np.exp(-values) * 10
+        # if self.verbose:
+        #     print('optimizing layout')
+        # Y = optimize_layout_euclidean(Y_init, Y_init.copy(), rows, cols, 20, X_pc.shape[0], epochs_per_sample, self.alpha, self.beta, self.rng_state, initial_alpha=0.01)
+        Y = UMAP(init=Y_init, min_dist=self.min_dist, n_components= self.dim, spread= self.spread, learning_rate=self.um_lr, n_epochs=self.um_epochs).fit_transform(X_pc)
+        return Y
 
 
-    def get_representatives(self, X, reduction = 'PCA'):
+    def get_representatives(self, X, reduction = 'PCA', corrected_PC = np.array([])):
 
-
-        if reduction == 'PCA':
+        if reduction == 'PCA' and X.shape[1] > self.pc_components:
 
             W_pc = self.pca.transform(self.W).astype(np.float32)
-            X_pc = self.pca.transform(X).astype(np.float32)
-
+            if not corrected_PC.shape[0]:
+                X_pc = self._get_XPCA(X)
+            else:
+                X_pc = corrected_PC
             if len(X_pc.shape) == 1:
                 X_pc = np.array([X_pc])
 
             min_dist_args = []
+            min_dists = []
             chunk = 1000
 
             for i in range(X.shape[0] // chunk + 1):
                 X_b = X_pc[i * chunk: (i + 1) * chunk]
-                min_dist_args.extend(list(get_closest_for_inputs(np.float32(X_b), W_pc)))
+                min_pos, min_val = get_closest_for_inputs(np.float32(X_b), W_pc)
+                min_dist_args.extend(list(min_pos))
+                min_dists.extend(list(min_val))
+
         else:
             if len(X.shape) == 1:
                 X = np.array([X])
 
             min_dist_args = []
-
+            min_dists = []
             chunk = 1000
 
-            for i in range(X.shape[0]//chunk + 1):
-                X_b = X[i * chunk : (i+1) * chunk].toarray()
-                min_dist_args.extend(list(get_closest_for_inputs(np.float32(X_b), self.W)))
+            for i in range(X.shape[0] // chunk + 1):
+                X_b = X[i * chunk: (i + 1) * chunk].toarray() if issparse(X) else X[i * chunk: (i + 1) * chunk]
 
-        return min_dist_args
+                min_pos, min_val = get_closest_for_inputs(np.float32(X_b), self.W)
+                min_dist_args.extend(list(min_pos))
+                min_dists.extend(list(min_val))
+
+        return min_dist_args, min_dists

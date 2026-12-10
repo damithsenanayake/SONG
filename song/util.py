@@ -1,6 +1,7 @@
 import numba
 import numpy as np
 from scipy.optimize import curve_fit
+from pynndescent import NNDescent
 
 
 @numba.njit("i4(i8[:])")
@@ -85,9 +86,12 @@ def sq_eucl_opt(A, B):
 
     return C
 
+
+
 @numba.njit(fastmath=True)
 def get_closest_for_inputs(X, W):
     min_dist_args = np.zeros(X.shape[0], dtype=np.int64)#
+    min_dists = np.zeros(X.shape[0], dtype = np.int64)
     batch_len = 5000
 
     for b in range(len(X)//batch_len + 1):
@@ -97,43 +101,82 @@ def get_closest_for_inputs(X, W):
         for i in range(pdists.shape[0]):
 
             min_dist_args[b*batch_len + i] = pdists[i].argmin()
-
-    return min_dist_args
-
-
-@numba.njit("Tuple((f4[:], i4[:]))(f4[:],f4[:,:], i8)", fastmath=True, parallel=True)
-def distances_and_neighbors(x, W, n_neis):
-    dists_2 = np.ones(W.shape[0], dtype=np.float32) * np.float32(np.inf)
-    neinds = [np.int32(1) for _ in range(n_neis)]#np.ones(n_neis, dtype=np.int32)
-    n_W = np.int32(W.shape[0])
-    n_dim = np.int32(W.shape[1])
-    for i in range(n_W):
-        w = W[i]
-        dist2 = np.float32(0)
-        for k in range(n_dim):
-            dist2 += pow(w[k] - x[k], 2)
-        dists_2[i] = dist2
-
-        ''' place dist2 in the neighbor list'''
-        e = dist2
-
-        if i < n_neis or dists_2[neinds[-1]] > e:
-            end = min(n_neis - 1, i)
-            mid = (end + 1) // 2
-            beg = 0
-            while end - beg and not (mid == beg or mid == end):
-                if dists_2[neinds[mid]] > e:
-                    end = mid
-                else:
-                    beg = mid
-                mid = beg + (end - beg) // 2
-            offset = dists_2[neinds[mid]] < e
-            neinds.insert(mid + offset, i)
-            neinds = neinds[:n_neis]
+            min_dists[b*batch_len + i] = pdists[i].min()
+    return min_dist_args, min_dists
 
 
-    return dists_2, np.array(neinds, dtype=np.int32)
 
+@numba.njit(fastmath=True)
+def get_fast_pairwise(X, W, k):
+    min_dist_args = np.zeros((X.shape[0], k), dtype=np.int64)  #
+    min_dists = np.zeros((X.shape[0],k), dtype=np.float32)
+    batch_len = 5000
+
+    for b in range(len(X) // batch_len + 1):
+
+        pdists = sq_eucl_opt(X[b * batch_len: (b + 1) * batch_len], W)
+
+        for i in range(pdists.shape[0]):
+            min_dist_args[b * batch_len + i] = get_closest(pdists[i],k)
+            min_dists[b * batch_len + i] = pdists[i][min_dist_args[b * batch_len + i]]
+    return min_dist_args, min_dists
+
+
+
+
+
+# @numba.njit(fastmath=True)
+def get_reverse_index(bmus, g_size):
+    index = [[] for _ in range(g_size)]
+    for i in range(len(bmus)):
+        index[bmus[i]].append(i)
+    return index
+
+# @numba.jit(fastmath=True)
+def combine_neighbors(index, neighbors):
+    candidates = []
+
+    for i in range(len(neighbors)):
+        candidates.extend(index[neighbors[i]])
+    return np.array(candidates)
+
+def get_neighbor_lists(G):
+    shp = np.arange(G.shape[0])
+
+    neighbor_tree = []#[[] for _ in range(len(G))]
+
+    for i in range(len(G)):
+        bix = np.logical_or(G[i] == 1 , G.T[i] == 1)
+        neighbor_tree.append(shp[bix])
+    return neighbor_tree
+
+# @numba.njit(fastmath=True)
+def get_fast_knn(X_pc, W_pc, x_k, G):
+    print('getting knns')
+    closest_cvs, _ = get_closest_for_inputs(X_pc, W_pc)
+    reverse_index = get_reverse_index(closest_cvs, G.shape[0])
+    knns = np.zeros((X_pc.shape[0], x_k))
+    knn_dists = np.zeros(knns.shape, dtype=np.float32)
+    values = np.zeros(X_pc.shape[0] * x_k, dtype=np.float32)
+    rows = np.zeros(X_pc.shape[0] * x_k, dtype=np.int32)
+    cols = np.zeros(X_pc.shape[0] * x_k, dtype=np.int32)
+    X_r = X_pc.reshape(X_pc.shape[0], 1, X_pc.shape[1])
+    neighbor_tree = get_neighbor_lists(G)
+    for i in range(X_pc.shape[0]):
+        # G_neis = G[closest_cvs[i]]
+        neighbors = neighbor_tree[closest_cvs[i]]
+        candidates = combine_neighbors(reverse_index, neighbors)
+        knn_entry, dists = get_fast_pairwise(X_r[i], X_pc[candidates], x_k)
+        knns[i] = candidates[knn_entry[0]]
+        knn_dists[i] = dists[0]
+        start_ix = i * x_k
+        end_ix = (i+1)  * x_k
+
+        values[start_ix:end_ix] = knn_dists[i]/(knn_dists[i][-1]+0.0001)
+        rows[start_ix:end_ix] = np.ones(x_k) * i
+        cols[start_ix:end_ix] = knns[i]
+
+    return values, rows, cols
 
 @numba.njit('f4(f4,f4)', fastmath=True, )
 def positive_clip(x, v):
